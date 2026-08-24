@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "nebulaONE Full-Text Search",
-  "version": "1.0.11",
-  "description": "Adds full chat/message content search on top of nebulaONE (not just chat titles).",
+  "version": "1.2.1",
+  "description": "Adds full chat/message content search on top of nebulaONE, plus an aggregated super-search overlay (Alt+Shift+S) across chats, artifacts, projects, and agents.",
   "permissions": ["storage", "activeTab", "scripting"],
   "host_permissions": [
     "https://cf.nebulaone.ai/*",
@@ -20,7 +20,7 @@
     },
     {
       "matches": ["https://cf.nebulaone.ai/*", "https://cs.nebulaone.ai/*"],
-      "js": ["lib/fuse.min.js", "indexer.js", "content.js"],
+      "js": ["lib/fuse.min.js", "indexer.js", "aggregate-indexer.js", "content.js", "super-search.js"],
       "css": ["styles.css"],
       "run_at": "document_idle"
     }

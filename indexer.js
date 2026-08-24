@@ -317,5 +317,6 @@ window.__nebulaSearch = {
   buildIndex,
   search,
   syncAll,
-  CONFIG
+  CONFIG,
+  waitForToken
 };
