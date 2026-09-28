@@ -185,7 +185,10 @@ const AGG_FUSE_OPTIONS = {
   includeScore: true,
   threshold: 0.35,
   ignoreLocation: true,
-  minMatchCharLength: 2
+  minMatchCharLength: 2,
+  // See indexer.js's FUSE_OPTIONS for why: multi-word queries should mean
+  // "all these words appear somewhere," not "match this exact phrase."
+  useExtendedSearch: true
 };
 
 async function buildAggregateIndex(forceRefresh = false) {

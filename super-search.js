@@ -60,10 +60,23 @@
     return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
+  // Multi-word queries highlight each individual word (OR), not just the
+  // literal phrase — same fix as content.js's buildQueryRegex, so a
+  // scattered/reordered occurrence of the words still lights up here too.
+  function buildQueryRegex(query) {
+    const words = String(query || "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(escapeRegExp);
+    if (!words.length) return null;
+    return new RegExp(`(${words.join("|")})`, "ig");
+  }
+
   function highlightSnippet(text, query) {
     const safe = escapeHtml(text || "").slice(0, 160);
-    if (!query) return safe;
-    const re = new RegExp(escapeRegExp(query), "ig");
+    const re = buildQueryRegex(query);
+    if (!re) return safe;
     return safe.replace(re, (m) => `<mark>${m}</mark>`);
   }
 
@@ -219,9 +232,9 @@
       searchTriggerEl.type = "button";
       searchTriggerEl.setAttribute("aria-label", "Search chats, artifacts, projects, and agents");
       searchTriggerEl.innerHTML = `
-        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none">
-          <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"></circle>
-          <path d="M20 20L16.5 16.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+        <svg xmlns="http://www.w3.org/2000/svg" width="19" height="19" viewBox="0 0 24 24" fill="none">
+          <circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"></circle>
+          <path d="M20 20L15.5 15.5" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"></path>
         </svg>
       `;
       searchTriggerEl.addEventListener("click", () => {

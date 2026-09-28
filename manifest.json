@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "nebulaONE Full-Text Search",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Adds full chat/message content search on top of nebulaONE, plus an aggregated super-search overlay (Alt+Shift+S) across chats, artifacts, projects, and agents.",
   "permissions": ["storage", "activeTab", "scripting"],
   "host_permissions": [

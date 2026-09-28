@@ -281,7 +281,14 @@ const FUSE_OPTIONS = {
   includeScore: true,
   threshold: 0.35,
   ignoreLocation: true,
-  minMatchCharLength: 2
+  minMatchCharLength: 2,
+  // Confirmed Fuse.js documented behavior (not a guess about nebulaONE):
+  // without this, a multi-word query is matched as one fuzzy phrase, so
+  // "chat search" wouldn't match text where those words appear apart from
+  // each other. Extended search treats space-separated words as an AND —
+  // every word must appear somewhere in the record — which is what "search
+  // for multiple words" should mean here.
+  useExtendedSearch: true
 };
 
 /**

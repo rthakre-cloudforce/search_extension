@@ -168,7 +168,8 @@
 
   function highlightMatch(text, query) {
     const safe = escapeHtml(text).slice(0, 200); // trim long messages
-    const re = new RegExp(escapeRegExp(query), "ig");
+    const re = buildQueryRegex(query);
+    if (!re) return safe;
     return safe.replace(re, (m) => `<mark>${m}</mark>`);
   }
 
@@ -183,6 +184,22 @@
     return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
+  // Confirmed bug fix: a multi-word query used to be matched as one
+  // literal contiguous phrase, so "chat search" would never highlight a
+  // sentence like "the search for this chat" even though both words are
+  // right there. Split on whitespace and OR the words together instead —
+  // each occurrence of any query word lights up, regardless of order or
+  // adjacency.
+  function buildQueryRegex(query) {
+    const words = String(query || "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(escapeRegExp);
+    if (!words.length) return null;
+    return new RegExp(`(${words.join("|")})`, "ig");
+  }
+
   function normalizeText(s) {
     return String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
   }
@@ -190,8 +207,6 @@
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
-
-  const PENDING_JUMP_KEY = "nebulaFtsPendingJump";
 
   // High confidence: if the target chat is already rendered as a real
   // sidebar link, clicking it drives React Router's own navigation exactly
@@ -237,8 +252,7 @@
       query,
       text: item.text,
       role: item.role,
-      url,
-      viaFullReload: false
+      url
     };
 
     console.log("[nebulaONE search] navigateToChat →", url, pending);
@@ -386,19 +400,16 @@
     }
 
     if (!target) {
-      if (!pending.viaFullReload) {
-        // Give it the full retry budget (~10s) before ever falling back —
-        // only reached if the message genuinely never showed up at all.
-        console.warn("[nebulaONE search] couldn't locate the message after in-app navigation, falling back to a full reload");
-        try {
-          sessionStorage.setItem(PENDING_JUMP_KEY, JSON.stringify({ ...pending, viaFullReload: true }));
-        } catch (e) {
-          // If storage isn't available, still force the reload — losing
-          // the exact-message jump is better than never navigating.
-        }
-        window.location.href = pending.url;
-        return;
-      }
+      // Confirmed bug fix: this used to force a full page reload
+      // (window.location.href = ...) as a "safety net" for when in-app
+      // navigation might have silently failed — but with the sidebar
+      // link-click strategy now reliable, this fallback was firing far
+      // more often for the ordinary case of "message just not found by
+      // fingerprint," turning a minor miss into a jarring, unrequested
+      // page refresh. Never force a reload — just say so and still run
+      // the whole-page query highlight, so the user isn't stranded but
+      // also isn't abruptly kicked out of wherever they were.
+      console.warn("[nebulaONE search] couldn't locate the exact message after in-app navigation — staying put, no reload");
       setStatus("Opened the chat — couldn't auto-scroll to the exact message.");
       setTimeout(() => setStatus(""), 4000);
       highlightQueryAndBuildFindBar(pending.query, document.body);
@@ -409,22 +420,6 @@
     setStatus("");
     highlightQueryAndBuildFindBar(pending.query, target);
   }
-
-  // Resume a jump that survived a full-page reload (the fallback path).
-  (function resumePendingJumpFromStorage() {
-    let pending;
-    try {
-      const raw = sessionStorage.getItem(PENDING_JUMP_KEY);
-      if (!raw) return;
-      sessionStorage.removeItem(PENDING_JUMP_KEY);
-      pending = JSON.parse(raw);
-    } catch (e) {
-      return;
-    }
-    if (!pending || !pending.chatId) return;
-    console.log("[nebulaONE search] resuming pending jump after full reload", pending);
-    resumeJump(pending);
-  })();
 
   // ------------------------------------------------------------------
   // Ctrl+F-style highlight + next/prev toolbar
@@ -512,7 +507,8 @@
       return;
     }
 
-    const re = new RegExp(escapeRegExp(query), "ig");
+    const re = buildQueryRegex(query);
+    if (!re) return;
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
@@ -567,9 +563,9 @@
     const bar = document.createElement("div");
     bar.id = "nebula-fts-findbar";
     bar.innerHTML = `
-      <button data-action="prev" title="Previous match (Shift+Enter)">▲</button>
+      <button data-action="prev" title="Previous match (Shift+Enter)"><span class="nebula-fts-chevron nebula-fts-chevron-up"></span></button>
       <span id="nebula-fts-findbar-count"></span>
-      <button data-action="next" title="Next match (Enter)">▼</button>
+      <button data-action="next" title="Next match (Enter)"><span class="nebula-fts-chevron nebula-fts-chevron-down"></span></button>
       <button data-action="close" title="Close (Esc)">✕</button>
     `;
     document.body.appendChild(bar);
