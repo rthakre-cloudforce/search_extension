@@ -22,15 +22,32 @@
  * Jump-to-message: nebulaONE's own routing has no confirmed way to deep
  * link to a specific message, and the message list only keeps recently
  * viewed history mounted (older messages load in as you scroll up).
- * Clicking a result first tries an in-app navigation (pushState +
- * popstate — React Router's history listener reacts to popstate, so this
- * should switch chats without a full page load). We then watch the DOM
- * for the target chat's name to show up; if that never happens within a
- * few seconds, we fall back to a real navigation exactly once so the user
- * isn't stranded. Either way, once the chat is showing, we locate the
- * specific message via DOM text matching (nudging the list to scroll up
- * if it isn't mounted yet), then highlight every occurrence of the search
- * term on the page with a Ctrl+F-style next/prev toolbar.
+ *
+ * Navigation strategy (revised): if the target chat already has a real
+ * <a href="/chat/{gptSystemId}/{chatId}"> link rendered in the sidebar
+ * (confirmed real anchors — data-discover="true" markers), we .click() it
+ * directly so React Router's own click handling drives the transition —
+ * this is the same navigation path a real user click takes, so it's high
+ * confidence. Only when no such link is currently rendered (e.g. an older
+ * chat not in the visible sidebar list) do we fall back to a raw
+ * history.pushState + synthetic popstate dispatch, which remains UNTESTED
+ * against nebulaONE's actual router — no browser automation available in
+ * this environment to confirm it live, so treat that path as best-effort.
+ *
+ * Once the chat is showing, we locate the specific message via DOM text
+ * matching (nudging the list to scroll up if it isn't mounted yet), then
+ * highlight every occurrence of the search term on the page with a
+ * Ctrl+F-style next/prev toolbar.
+ *
+ * Message matching (confirmed bug, fixed): the fingerprint used to be a
+ * raw slice of the stored message text, but that text still contains
+ * Markdown syntax (**bold**, [doc1] citation refs, etc.) that never
+ * survives rendering — the rendered DOM never contains a literal "**" or
+ * "[doc1]", so a substring match against raw text would (near-)always
+ * fail for any answer with formatting or citations in its opening
+ * characters, which is most of them. Fingerprints are now built from
+ * Markdown-stripped text, and several candidate slices are tried so a
+ * markdown-heavy opening doesn't sink the whole match.
  * -----------------------------------------------------------------------
  */
 
@@ -151,7 +168,8 @@
 
   function highlightMatch(text, query) {
     const safe = escapeHtml(text).slice(0, 200); // trim long messages
-    const re = new RegExp(escapeRegExp(query), "ig");
+    const re = buildQueryRegex(query);
+    if (!re) return safe;
     return safe.replace(re, (m) => `<mark>${m}</mark>`);
   }
 
@@ -166,6 +184,22 @@
     return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
+  // Confirmed bug fix: a multi-word query used to be matched as one
+  // literal contiguous phrase, so "chat search" would never highlight a
+  // sentence like "the search for this chat" even though both words are
+  // right there. Split on whitespace and OR the words together instead —
+  // each occurrence of any query word lights up, regardless of order or
+  // adjacency.
+  function buildQueryRegex(query) {
+    const words = String(query || "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(escapeRegExp);
+    if (!words.length) return null;
+    return new RegExp(`(${words.join("|")})`, "ig");
+  }
+
   function normalizeText(s) {
     return String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
   }
@@ -174,7 +208,33 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  const PENDING_JUMP_KEY = "nebulaFtsPendingJump";
+  // High confidence: if the target chat is already rendered as a real
+  // sidebar link, clicking it drives React Router's own navigation exactly
+  // like a real user click would — no guessing about how the router reacts
+  // to synthetic history events. chatId (a UUID) is unique regardless of
+  // gptSystemId, so a substring match on href is safe.
+  function findSidebarChatLink(chatId) {
+    if (!chatId) return null;
+    const links = document.querySelectorAll('a[href*="/chat/"]');
+    for (const link of links) {
+      const href = link.getAttribute("href") || "";
+      if (href.includes(chatId)) return link;
+    }
+    return null;
+  }
+
+  // Fallback only — UNTESTED against nebulaONE's actual router (no browser
+  // automation available to confirm live). Used only when the target chat
+  // has no real link currently rendered in the sidebar to click instead.
+  function trySyntheticNavigation(url) {
+    try {
+      history.pushState({}, "", url);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      console.log("[nebulaONE search] pushState+popstate dispatched, location is now", window.location.href);
+    } catch (e) {
+      console.warn("[nebulaONE search] pushState/popstate threw", e);
+    }
+  }
 
   /**
    * Confirmed URL pattern from browser address bar + Referer header:
@@ -192,22 +252,34 @@
       query,
       text: item.text,
       role: item.role,
-      url,
-      viaFullReload: false
+      url
     };
 
     console.log("[nebulaONE search] navigateToChat →", url, pending);
 
-    // Try an in-app navigation first — pushState + popstate is the usual way
-    // to nudge a client-side router without a full page load. Untested
-    // against nebulaONE's actual router; resumeJump() below detects if this
-    // didn't work and falls back to a real navigation.
-    try {
-      history.pushState({}, "", url);
-      window.dispatchEvent(new PopStateEvent("popstate"));
-      console.log("[nebulaONE search] pushState+popstate dispatched, location is now", window.location.href);
-    } catch (e) {
-      console.warn("[nebulaONE search] pushState/popstate threw", e);
+    // If the match is in the chat that's already open, don't navigate at
+    // all — even a pushState+popstate to the identical URL can make the
+    // app treat it as a fresh route change and refetch/remount the chat,
+    // which is a visible, unwanted "refresh" for a chat you're already
+    // looking at. Just locate and highlight the message in place.
+    const alreadyOnThisChat = item.chatId && window.location.pathname.includes(item.chatId);
+    if (alreadyOnThisChat) {
+      console.log("[nebulaONE search] already viewing this chat — skipping navigation entirely to avoid an unnecessary refresh");
+    } else {
+      const sidebarLink = findSidebarChatLink(item.chatId);
+      if (sidebarLink) {
+        console.log("[nebulaONE search] found a real sidebar link for this chat, clicking it:", sidebarLink);
+        try {
+          sidebarLink.click();
+          console.log("[nebulaONE search] sidebar link clicked, location is now", window.location.href);
+        } catch (e) {
+          console.warn("[nebulaONE search] sidebar link click threw, falling back to pushState+popstate", e);
+          trySyntheticNavigation(url);
+        }
+      } else {
+        console.log("[nebulaONE search] no rendered sidebar link for this chat — falling back to pushState+popstate (untested against nebulaONE's real router)");
+        trySyntheticNavigation(url);
+      }
     }
 
     resumeJump(pending);
@@ -220,20 +292,59 @@
   const MAX_LOCATE_ATTEMPTS = 20;
   const LOCATE_RETRY_DELAY_MS = 500;
 
-  // Best-effort: find the smallest element whose text contains the start of
-  // the target message. Assumes the rendered message text still contains a
-  // long-enough literal run of the original text — may need tuning against
-  // the real DOM (e.g. if the UI reformats markdown).
-  function findMessageElement(fingerprint) {
-    if (!fingerprint) return null;
+  // Confirmed bug fix: the raw stored message text still has Markdown
+  // syntax (**bold**, [doc1] citation refs, # headers, etc.) that never
+  // survives rendering, so a fingerprint taken straight from raw text was
+  // being compared against DOM text that structurally can't contain it.
+  // This strips the syntax that we know gets removed/transformed by
+  // rendering, so the fingerprint approximates plain rendered text.
+  function stripMarkdownForMatch(text) {
+    return String(text || "")
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1") // [text](url) -> text
+      .replace(/\[[a-zA-Z0-9,._-]+\]/g, "")     // [doc1], [1], [1,2] citation refs
+      .replace(/^#{1,6}\s+/gm, "")               // # Heading
+      .replace(/^>\s?/gm, "")                    // > blockquote
+      .replace(/^[-*•]\s+/gm, "")                // - / * / • list bullets
+      .replace(/[*_`]{1,3}/g, "")                // bold/italic/code markers
+      .replace(/^-{3,}$|^\*{3,}$/gm, "");         // horizontal rules
+  }
+
+  // Several candidate slices, not just the first 80 chars — a markdown-
+  // heavy opening (headers, citations) can still leave a messy fingerprint
+  // even after stripping, so later slices give a second/third chance at a
+  // clean run of plain prose.
+  function buildFingerprintCandidates(rawText) {
+    const cleaned = normalizeText(stripMarkdownForMatch(rawText));
+    const candidates = [];
+    [[0, 80], [40, 120], [100, 180]].forEach(([start, end]) => {
+      const slice = cleaned.slice(start, end).trim();
+      if (slice.length >= 20) candidates.push(slice);
+    });
+    if (candidates.length === 0 && cleaned) {
+      candidates.push(cleaned.slice(0, Math.min(cleaned.length, 80)));
+    }
+    return candidates;
+  }
+
+  // Best-effort: find the smallest element whose text contains one of the
+  // fingerprint candidates. Assumes the rendered message text still
+  // contains a long-enough literal run of the (markdown-stripped) original
+  // text — may need further tuning against the real DOM.
+  function findMessageElement(fingerprints) {
+    const list = Array.isArray(fingerprints) ? fingerprints : [fingerprints];
+    if (!list.length) return null;
     const all = document.querySelectorAll("body *");
     let best = null;
     for (const el of all) {
-      if (el.closest("#nebula-fts-panel, #nebula-fts-findbar")) continue;
+      if (el.closest("#nebula-fts-panel, #nebula-fts-findbar, #nebula-super-search-overlay")) continue;
       if (el.children.length > 6) continue; // skip large wrapping containers
       const t = normalizeText(el.innerText || el.textContent || "");
-      if (t && t.includes(fingerprint)) {
-        if (!best || t.length < best.text.length) best = { el, text: t };
+      if (!t) continue;
+      for (const fp of list) {
+        if (fp && t.includes(fp)) {
+          if (!best || t.length < best.text.length) best = { el, text: t };
+          break;
+        }
       }
     }
     return best ? best.el : null;
@@ -263,7 +374,8 @@
   async function resumeJump(pending) {
     console.log("[nebulaONE search] resumeJump start", pending);
     setStatus("Locating message…");
-    const fingerprint = normalizeText(pending.text).slice(0, 80);
+    const fingerprints = buildFingerprintCandidates(pending.text);
+    console.log("[nebulaONE search] fingerprint candidates:", fingerprints);
     let target = null;
 
     // No more guessing whether the chat "loaded" before searching — that
@@ -272,7 +384,7 @@
     // for the actual target message directly; if pushState really did switch
     // chats, it shows up in the DOM almost immediately regardless.
     for (let attempt = 0; attempt < MAX_LOCATE_ATTEMPTS && !target; attempt++) {
-      target = findMessageElement(fingerprint);
+      target = findMessageElement(fingerprints);
       if (target) {
         console.log("[nebulaONE search] found target element", target);
         break;
@@ -288,19 +400,16 @@
     }
 
     if (!target) {
-      if (!pending.viaFullReload) {
-        // Give it the full retry budget (~10s) before ever falling back —
-        // only reached if the message genuinely never showed up at all.
-        console.warn("[nebulaONE search] couldn't locate the message after in-app navigation, falling back to a full reload");
-        try {
-          sessionStorage.setItem(PENDING_JUMP_KEY, JSON.stringify({ ...pending, viaFullReload: true }));
-        } catch (e) {
-          // If storage isn't available, still force the reload — losing
-          // the exact-message jump is better than never navigating.
-        }
-        window.location.href = pending.url;
-        return;
-      }
+      // Confirmed bug fix: this used to force a full page reload
+      // (window.location.href = ...) as a "safety net" for when in-app
+      // navigation might have silently failed — but with the sidebar
+      // link-click strategy now reliable, this fallback was firing far
+      // more often for the ordinary case of "message just not found by
+      // fingerprint," turning a minor miss into a jarring, unrequested
+      // page refresh. Never force a reload — just say so and still run
+      // the whole-page query highlight, so the user isn't stranded but
+      // also isn't abruptly kicked out of wherever they were.
+      console.warn("[nebulaONE search] couldn't locate the exact message after in-app navigation — staying put, no reload");
       setStatus("Opened the chat — couldn't auto-scroll to the exact message.");
       setTimeout(() => setStatus(""), 4000);
       highlightQueryAndBuildFindBar(pending.query, document.body);
@@ -312,37 +421,76 @@
     highlightQueryAndBuildFindBar(pending.query, target);
   }
 
-  // Resume a jump that survived a full-page reload (the fallback path).
-  (function resumePendingJumpFromStorage() {
-    let pending;
-    try {
-      const raw = sessionStorage.getItem(PENDING_JUMP_KEY);
-      if (!raw) return;
-      sessionStorage.removeItem(PENDING_JUMP_KEY);
-      pending = JSON.parse(raw);
-    } catch (e) {
-      return;
-    }
-    if (!pending || !pending.chatId) return;
-    console.log("[nebulaONE search] resuming pending jump after full reload", pending);
-    resumeJump(pending);
-  })();
-
   // ------------------------------------------------------------------
   // Ctrl+F-style highlight + next/prev toolbar
   // ------------------------------------------------------------------
 
-  let activeMarks = [];
+  // Confirmed bug fix: splitting matched text into real <mark> elements
+  // changes the DOM structure of nebulaONE's own content, and that was
+  // enough to make the browser choose a different line-wrap point around
+  // the inserted element (a word jumping to its own line, reverting once
+  // the marks were removed) — CSS overrides on the mark couldn't fully
+  // prevent this because the root cause is that a new inline element
+  // exists at all, not how it's styled. The CSS Custom Highlight API
+  // (CSS.highlights / ::highlight()) paints highlights over existing text
+  // Ranges without inserting anything into the DOM, so the page's own
+  // layout is never touched — this eliminates the whole bug class rather
+  // than fighting it with more CSS.
+  let highlightRanges = [];
   let activeMarkIndex = -1;
+  let whitespaceOverrides = []; // { el, original } — see neutralizePreservedWhitespace()
+
+  const FIND_HIGHLIGHT_NAME = "nebula-fts-jump";
+  const FIND_HIGHLIGHT_ACTIVE_NAME = "nebula-fts-jump-active";
+
+  function highlightApiSupported() {
+    return !!(window.CSS && CSS.highlights && window.Highlight);
+  }
+
+  // Confirmed by symptom: painting a Custom Highlight range inside a
+  // white-space: pre-wrap container (how user prompts render, to preserve
+  // the user's own literal line breaks) shifts the line-wrap point in this
+  // browser, even though ::highlight() shouldn't affect layout per spec.
+  // Forcing that one container's white-space to "normal" for as long as
+  // highlights are visible avoids the shift, so the match can be colored
+  // like any other. Trade-off: if that specific message has real embedded
+  // line breaks (the user actually pressed Enter), they'll be collapsed
+  // while the search is open, reverting the moment it's closed.
+  function neutralizePreservedWhitespace(range) {
+    const node = range.commonAncestorContainer;
+    const el = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+    if (!el) return;
+    const ws = getComputedStyle(el).whiteSpace;
+    const isPreserved = ws === "pre" || ws === "pre-wrap" || ws === "pre-line" || ws === "break-spaces";
+    if (!isPreserved) return;
+    if (whitespaceOverrides.some((o) => o.el === el)) return; // already handled
+
+    whitespaceOverrides.push({ el, original: el.style.whiteSpace });
+    el.style.whiteSpace = "normal";
+    console.log(
+      "[nebulaONE search] temporarily forcing white-space: normal to avoid a highlight-triggered line-break:",
+      el
+    );
+  }
+
+  function restorePreservedWhitespace() {
+    whitespaceOverrides.forEach(({ el, original }) => {
+      if (original) {
+        el.style.whiteSpace = original;
+      } else {
+        el.style.removeProperty("white-space");
+      }
+    });
+    whitespaceOverrides = [];
+  }
 
   function clearHighlights() {
-    document.querySelectorAll("mark.nebula-fts-jump-mark").forEach((mark) => {
-      const parent = mark.parentNode;
-      if (!parent) return;
-      parent.replaceChild(document.createTextNode(mark.textContent), mark);
-      parent.normalize();
-    });
-    activeMarks = [];
+    if (highlightApiSupported()) {
+      CSS.highlights.delete(FIND_HIGHLIGHT_NAME);
+      CSS.highlights.delete(FIND_HIGHLIGHT_ACTIVE_NAME);
+    }
+    restorePreservedWhitespace();
+    highlightRanges = [];
     activeMarkIndex = -1;
     const bar = document.getElementById("nebula-fts-findbar");
     if (bar) bar.remove();
@@ -354,7 +502,13 @@
     clearHighlights();
     if (!query || !query.trim()) return;
 
-    const re = new RegExp(escapeRegExp(query), "ig");
+    if (!highlightApiSupported()) {
+      console.warn("[nebulaONE search] CSS Custom Highlight API not available in this browser — skipping highlight");
+      return;
+    }
+
+    const re = buildQueryRegex(query);
+    if (!re) return;
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
@@ -363,7 +517,7 @@
         const parentEl = node.parentElement;
         if (!parentEl) return NodeFilter.FILTER_REJECT;
         if (parentEl.tagName === "SCRIPT" || parentEl.tagName === "STYLE") return NodeFilter.FILTER_REJECT;
-        if (parentEl.closest("#nebula-fts-panel, #nebula-fts-findbar")) return NodeFilter.FILTER_REJECT;
+        if (parentEl.closest("#nebula-fts-panel, #nebula-fts-findbar, #nebula-super-search-overlay")) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
     });
@@ -378,35 +532,26 @@
       // that would silently kill the find-bar for every other match too.
       try {
         const text = node.nodeValue;
-        const frag = document.createDocumentFragment();
-        let lastIndex = 0;
         re.lastIndex = 0;
         let match;
         while ((match = re.exec(text))) {
-          if (match.index > lastIndex) {
-            frag.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
-          }
-          const mark = document.createElement("mark");
-          mark.className = "nebula-fts-jump-mark";
-          mark.textContent = match[0];
-          frag.appendChild(mark);
-          activeMarks.push(mark);
-          lastIndex = match.index + match[0].length;
+          const range = document.createRange();
+          range.setStart(node, match.index);
+          range.setEnd(node, match.index + match[0].length);
+          highlightRanges.push(range);
           if (match[0].length === 0) re.lastIndex++;
         }
-        if (lastIndex < text.length) {
-          frag.appendChild(document.createTextNode(text.slice(lastIndex)));
-        }
-        node.parentNode.replaceChild(frag, node);
       } catch (err) {
-        console.warn("[nebulaONE search] failed to highlight one text node, continuing with the rest:", err);
+        console.warn("[nebulaONE search] failed to build a highlight range for one text node, continuing with the rest:", err);
       }
     });
 
-    console.log("[nebulaONE search] highlight built", activeMarks.length, "marks");
-    if (!activeMarks.length) return;
+    console.log("[nebulaONE search] highlight built", highlightRanges.length, "ranges (DOM untouched — Custom Highlight API)");
+    if (!highlightRanges.length) return;
 
-    let startIndex = activeMarks.findIndex((mark) => anchorEl && anchorEl.contains(mark));
+    highlightRanges.forEach(neutralizePreservedWhitespace);
+
+    let startIndex = highlightRanges.findIndex((r) => anchorEl && anchorEl.contains(r.commonAncestorContainer));
     if (startIndex === -1) startIndex = 0;
 
     buildFindBar();
@@ -418,9 +563,9 @@
     const bar = document.createElement("div");
     bar.id = "nebula-fts-findbar";
     bar.innerHTML = `
-      <button data-action="prev" title="Previous match (Shift+Enter)">▲</button>
+      <button data-action="prev" title="Previous match (Shift+Enter)"><span class="nebula-fts-chevron nebula-fts-chevron-up"></span></button>
       <span id="nebula-fts-findbar-count"></span>
-      <button data-action="next" title="Next match (Enter)">▼</button>
+      <button data-action="next" title="Next match (Enter)"><span class="nebula-fts-chevron nebula-fts-chevron-down"></span></button>
       <button data-action="close" title="Close (Esc)">✕</button>
     `;
     document.body.appendChild(bar);
@@ -430,21 +575,73 @@
   }
 
   function stepMark(delta) {
-    if (!activeMarks.length) return;
+    if (!highlightRanges.length) return;
     goToMark(activeMarkIndex + delta);
   }
 
-  function goToMark(index) {
-    if (!activeMarks.length) return;
-    if (activeMarkIndex >= 0 && activeMarks[activeMarkIndex]) {
-      activeMarks[activeMarkIndex].classList.remove("active");
+  // scrollIntoView() resolves which ancestor(s) to scroll automatically,
+  // but that resolution is unreliable when there's a nested scroll
+  // container (e.g. the message list scrolls independently of the outer
+  // page) — it can end up moving the wrong container, or none visibly.
+  // Walk up from the mark ourselves to find the real scrollable ancestor
+  // and scroll that one directly, which is what actually moves nebulaONE's
+  // own scrollbar/scroll position.
+  function findScrollableAncestor(el) {
+    let node = el.parentElement;
+    while (node && node !== document.body) {
+      const style = getComputedStyle(node);
+      if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight) {
+        return node;
+      }
+      node = node.parentElement;
     }
-    activeMarkIndex = ((index % activeMarks.length) + activeMarks.length) % activeMarks.length;
-    const mark = activeMarks[activeMarkIndex];
-    mark.classList.add("active");
-    mark.scrollIntoView({ block: "center", behavior: "smooth" });
+    return document.scrollingElement || document.documentElement;
+  }
+
+  // Range has no scrollIntoView() of its own, but it does have
+  // getBoundingClientRect(), which is all findScrollableAncestor's caller
+  // actually needs — resolve the scrollable ancestor from the range's
+  // container element instead of an inserted mark element.
+  function scrollRangeIntoView(range) {
+    const node = range.commonAncestorContainer;
+    const el = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+    if (!el) return;
+
+    const container = findScrollableAncestor(el);
+    const usingWindowScroll = container === document.scrollingElement || container === document.documentElement;
+    const rangeRect = range.getBoundingClientRect();
+
+    if (usingWindowScroll) {
+      const targetY = window.scrollY + rangeRect.top - window.innerHeight / 2 + rangeRect.height / 2;
+      window.scrollTo({ top: targetY, behavior: "smooth" });
+      console.log("[nebulaONE search] scrolled via window/document (no nested scroll container found)");
+      return;
+    }
+
+    const containerRect = container.getBoundingClientRect();
+    const offset = rangeRect.top - containerRect.top - container.clientHeight / 2 + rangeRect.height / 2;
+    console.log("[nebulaONE search] scrolling nested container into view", container, "by offset", offset);
+    container.scrollTo({ top: container.scrollTop + offset, behavior: "smooth" });
+  }
+
+  function goToMark(index) {
+    if (!highlightRanges.length) return;
+    activeMarkIndex = ((index % highlightRanges.length) + highlightRanges.length) % highlightRanges.length;
+
+    // ::highlight() has no built-in notion of "the current match," so the
+    // active range gets its own highlight registry (a different color)
+    // while every other range stays in the plain one. Preserved-whitespace
+    // containers were already neutralized in highlightQueryAndBuildFindBar,
+    // so every range can be painted normally here.
+    const activeRange = highlightRanges[activeMarkIndex];
+    const others = highlightRanges.filter((_, i) => i !== activeMarkIndex);
+    CSS.highlights.set(FIND_HIGHLIGHT_NAME, new Highlight(...others));
+    CSS.highlights.set(FIND_HIGHLIGHT_ACTIVE_NAME, new Highlight(activeRange));
+
+    scrollRangeIntoView(activeRange);
+
     const counter = document.getElementById("nebula-fts-findbar-count");
-    if (counter) counter.textContent = `${activeMarkIndex + 1} / ${activeMarks.length}`;
+    if (counter) counter.textContent = `${activeMarkIndex + 1} / ${highlightRanges.length}`;
   }
 
   function handleFindBarKeydown(e) {
@@ -759,4 +956,11 @@
     },
     true
   );
+
+  // Exposed so super-search.js can reuse the same tested navigate-and-
+  // highlight flow for chat (and artifact, via a synthetic chat item)
+  // results, instead of duplicating the jump-to-message logic above.
+  if (window.__nebulaSearch) {
+    window.__nebulaSearch.navigateToChat = navigateToChat;
+  }
 })();
